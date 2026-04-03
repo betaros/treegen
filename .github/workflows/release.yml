@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Release
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: ""
+            asset_name: treegen-linux-amd64
+          - goos: linux
+            goarch: arm64
+            suffix: ""
+            asset_name: treegen-linux-arm64
+          - goos: windows
+            goarch: amd64
+            suffix: ".exe"
+            asset_name: treegen-windows-amd64
+          - goos: darwin
+            goarch: amd64
+            suffix: ""
+            asset_name: treegen-darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            suffix: ""
+            asset_name: treegen-darwin-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${{ github.ref_name }}" \
+            -o "${{ matrix.asset_name }}${{ matrix.suffix }}" \
+            .
+
+      - name: Create archive (Unix)
+        if: matrix.goos != 'windows'
+        run: |
+          tar -czf "${{ matrix.asset_name }}.tar.gz" \
+            "${{ matrix.asset_name }}" \
+            i18n/ \
+            README.md \
+            LICENSE
+        # Remove LICENSE line above if you don't have one yet
+
+      - name: Create archive (Windows)
+        if: matrix.goos == 'windows'
+        run: |
+          zip "${{ matrix.asset_name }}.zip" \
+            "${{ matrix.asset_name }}${{ matrix.suffix }}" \
+            README.md
+          # zip doesn't recurse by default — add i18n files explicitly
+          zip -r "${{ matrix.asset_name }}.zip" i18n/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: |
+            ${{ matrix.asset_name }}.tar.gz
+            ${{ matrix.asset_name }}.zip
+          if-no-files-found: ignore
+          retention-days: 1
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed for changelog generation
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          # Collect commits since the previous tag
+          PREV_TAG=$(git tag --sort=-version:refname | sed -n '2p')
+          if [ -z "$PREV_TAG" ]; then
+            LOG=$(git log --pretty=format:"- %s (%h)" HEAD)
+          else
+            LOG=$(git log --pretty=format:"- %s (%h)" "${PREV_TAG}..HEAD")
+          fi
+          # Write to a file to preserve newlines
+          echo "$LOG" > changelog.txt
+          echo "log_file=changelog.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Compute checksums
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz *.zip 2>/dev/null > SHA256SUMS.txt || true
+          cat SHA256SUMS.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "treegen ${{ github.ref_name }}"
+          body_path: changelog.txt
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
