@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,45 +11,201 @@ import (
 	"unicode"
 )
 
-func main() {
-	inputFile := "tree.md"
-	if len(os.Args) > 1 {
-		inputFile = os.Args[1]
-	}
+const version = "2.0.0"
 
-	outputDir := "."
-	if len(os.Args) > 2 {
-		outputDir = os.Args[2]
-	}
+// ── i18n ─────────────────────────────────────────────────────────────────────
 
-	entries, err := parseTree(inputFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Fehler beim Lesen von %s: %v\n", inputFile, err)
-		os.Exit(1)
-	}
-
-	if len(entries) == 0 {
-		fmt.Println("Keine Einträge gefunden.")
-		return
-	}
-
-	created, skipped, errs := createStructure(outputDir, entries)
-
-	fmt.Printf("\n✅ Fertig: %d erstellt, %d übersprungen", created, skipped)
-	if errs > 0 {
-		fmt.Printf(", %d Fehler", errs)
-	}
-	fmt.Println()
+// Messages holds every user-visible string, loaded from a JSON language file.
+type Messages struct {
+	Lang            string `json:"lang"`
+	UsageHeader     string `json:"usage_header"`
+	UsageLine       string `json:"usage_line"`
+	UsageOptions    string `json:"usage_options"`
+	FlagLang        string `json:"flag_lang"`
+	FlagLangDir     string `json:"flag_lang_dir"`
+	FlagDry         string `json:"flag_dry"`
+	FlagVerbose     string `json:"flag_verbose"`
+	FlagHelp        string `json:"flag_help"`
+	FlagVersion     string `json:"flag_version"`
+	DefaultInput    string `json:"default_input"`
+	DefaultOutput   string `json:"default_output"`
+	ErrRead         string `json:"err_read"`
+	ErrNoEntries    string `json:"err_no_entries"`
+	ErrMkdir        string `json:"err_mkdir"`
+	ErrParent       string `json:"err_parent"`
+	ErrCreate       string `json:"err_create"`
+	ErrLangLoad     string `json:"err_lang_load"`
+	ErrLangFallback string `json:"err_lang_fallback"`
+	DryRunHint      string `json:"dry_run_hint"`
+	CreatedDir      string `json:"created_dir"`
+	CreatedFile     string `json:"created_file"`
+	SkippedFile     string `json:"skipped_file"`
+	Summary         string `json:"summary"`
+	Version         string `json:"version"`
 }
 
-// entry represents a single file or directory parsed from the tree
+// englishFallback is compiled-in so the tool works without any i18n/ directory.
+var englishFallback = Messages{
+	Lang:            "en",
+	UsageHeader:     "Usage:",
+	UsageLine:       "  treegen [options] [input.md] [output-directory]",
+	UsageOptions:    "Options:",
+	FlagLang:        "Language (de, en, fr, es, ja). Default: system language",
+	FlagLangDir:     "Directory containing language files (default: ./i18n)",
+	FlagDry:         "Dry run – show what would be created without creating files",
+	FlagVerbose:     "Verbose output",
+	FlagHelp:        "Show help",
+	FlagVersion:     "Show version",
+	DefaultInput:    "tree.md",
+	DefaultOutput:   "current directory",
+	ErrRead:         "Error reading %q: %v",
+	ErrNoEntries:    "No entries found in %q.",
+	ErrMkdir:        "Could not create directory: %s → %v",
+	ErrParent:       "Could not create parent directory for %s → %v",
+	ErrCreate:       "Could not create file: %s → %v",
+	ErrLangLoad:     "Could not load language file %q: %v",
+	ErrLangFallback: "Falling back to English.",
+	DryRunHint:      "── DRY RUN – no files will be created ──",
+	CreatedDir:      "📁  %s/",
+	CreatedFile:     "📄  %s",
+	SkippedFile:     "⏭   %s (already exists)",
+	Summary:         "\n✅  Done: %d created, %d skipped, %d errors\n",
+	Version:         "treegen v" + version,
+}
+
+// loadMessages finds and parses the JSON file for the requested language.
+// Falls back to englishFallback on any error.
+func loadMessages(langCode, langDir string) Messages {
+	path := filepath.Join(langDir, langCode+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if langCode != "en" {
+			fmt.Fprintf(os.Stderr, englishFallback.ErrLangLoad+"\n", path, err)
+			fmt.Fprintln(os.Stderr, englishFallback.ErrLangFallback)
+		}
+		return englishFallback
+	}
+	var m Messages
+	if err := json.Unmarshal(data, &m); err != nil {
+		fmt.Fprintf(os.Stderr, englishFallback.ErrLangLoad+"\n", path, err)
+		fmt.Fprintln(os.Stderr, englishFallback.ErrLangFallback)
+		return englishFallback
+	}
+	return m
+}
+
+// systemLang returns a two-letter language code from env vars, fallback "en".
+func systemLang() string {
+	for _, env := range []string{"LANGUAGE", "LANG", "LC_ALL", "LC_MESSAGES"} {
+		val := os.Getenv(env)
+		if len(val) >= 2 {
+			code := strings.ToLower(val[:2])
+			switch code {
+			case "de", "en", "fr", "es", "ja":
+				return code
+			}
+		}
+	}
+	return "en"
+}
+
+// ── domain types ─────────────────────────────────────────────────────────────
+
 type entry struct {
 	path  string
 	isDir bool
 }
 
-// parseTree reads a Markdown file and extracts file/directory paths from tree notation.
-// Supports: ├──, └──, │, spaces, and comment suffixes after whitespace.
+// ── CLI ──────────────────────────────────────────────────────────────────────
+
+func main() {
+	// Pre-parse: detect --lang / --lang-dir before building the real flag set
+	// so that flag descriptions are already in the correct language.
+	preLang := systemLang()
+	preLangDir := "./i18n"
+	for i, arg := range os.Args[1:] {
+		switch {
+		case strings.HasPrefix(arg, "--lang=") || strings.HasPrefix(arg, "-lang="):
+			preLang = strings.SplitN(arg, "=", 2)[1]
+		case (arg == "--lang" || arg == "-lang") && i+1 < len(os.Args)-1:
+			preLang = os.Args[i+2]
+		case strings.HasPrefix(arg, "--lang-dir=") || strings.HasPrefix(arg, "-lang-dir="):
+			preLangDir = strings.SplitN(arg, "=", 2)[1]
+		case (arg == "--lang-dir" || arg == "-lang-dir") && i+1 < len(os.Args)-1:
+			preLangDir = os.Args[i+2]
+		}
+	}
+
+	msg := loadMessages(preLang, preLangDir)
+
+	fs := flag.NewFlagSet("treegen", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+
+	var (
+		flagLang    = fs.String("lang", preLang, msg.FlagLang)
+		flagLangDir = fs.String("lang-dir", preLangDir, msg.FlagLangDir)
+		flagDry     = fs.Bool("dry-run", false, msg.FlagDry)
+		flagVerbose = fs.Bool("verbose", false, msg.FlagVerbose)
+		flagHelp    = fs.Bool("help", false, msg.FlagHelp)
+		flagVersion = fs.Bool("version", false, msg.FlagVersion)
+	)
+
+	fs.Usage = func() {
+		fmt.Println(msg.UsageHeader)
+		fmt.Println(msg.UsageLine)
+		fmt.Println()
+		fmt.Println(msg.UsageOptions)
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
+
+	// Reload if --lang changed after initial load
+	if *flagLang != preLang || *flagLangDir != preLangDir {
+		msg = loadMessages(*flagLang, *flagLangDir)
+	}
+
+	if *flagHelp {
+		fs.Usage()
+		return
+	}
+	if *flagVersion {
+		fmt.Println(msg.Version)
+		return
+	}
+
+	args := fs.Args()
+	inputFile := msg.DefaultInput
+	if len(args) > 0 {
+		inputFile = args[0]
+	}
+	outputDir := "."
+	if len(args) > 1 {
+		outputDir = args[1]
+	}
+
+	entries, err := parseTree(inputFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, msg.ErrRead+"\n", inputFile, err)
+		os.Exit(1)
+	}
+	if len(entries) == 0 {
+		fmt.Fprintf(os.Stderr, msg.ErrNoEntries+"\n", inputFile)
+		os.Exit(1)
+	}
+
+	if *flagDry {
+		fmt.Println(msg.DryRunHint)
+	}
+
+	created, skipped, errs := createStructure(outputDir, entries, *flagDry, *flagVerbose, msg)
+	fmt.Printf(msg.Summary, created, skipped, errs)
+}
+
+// ── parser ────────────────────────────────────────────────────────────────────
+
 func parseTree(filename string) ([]entry, error) {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -55,28 +213,26 @@ func parseTree(filename string) ([]entry, error) {
 	}
 	defer f.Close()
 
-	var entries []entry
-	// depthStack maps visual indent depth → path segment
 	type stackItem struct {
 		depth int
 		name  string
 	}
-	var stack []stackItem
+	var (
+		entries []entry
+		stack   []stackItem
+	)
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-
-		// Skip code fences, blank lines, and pure markdown (headers etc.)
 		trimmed := strings.TrimSpace(line)
+
 		if trimmed == "" ||
 			strings.HasPrefix(trimmed, "```") ||
 			strings.HasPrefix(trimmed, "#") ||
-			strings.HasPrefix(trimmed, "-") && !strings.ContainsAny(trimmed, "├└│") {
+			(strings.HasPrefix(trimmed, "-") && !strings.ContainsAny(trimmed, "├└│")) {
 			continue
 		}
-
-		// Only process lines that look like tree lines
 		if !isTreeLine(line) {
 			continue
 		}
@@ -86,31 +242,25 @@ func parseTree(filename string) ([]entry, error) {
 			continue
 		}
 
-		// Pop stack entries that are at the same or deeper level
 		for len(stack) > 0 && stack[len(stack)-1].depth >= depth {
 			stack = stack[:len(stack)-1]
 		}
 
-		// Build full path from stack
 		parts := make([]string, 0, len(stack)+1)
 		for _, s := range stack {
 			parts = append(parts, s.name)
 		}
 		parts = append(parts, name)
-		fullPath := filepath.Join(parts...)
 
-		entries = append(entries, entry{path: fullPath, isDir: isDir})
+		entries = append(entries, entry{path: filepath.Join(parts...), isDir: isDir})
 
 		if isDir {
 			stack = append(stack, stackItem{depth: depth, name: name})
 		}
 	}
-
 	return entries, scanner.Err()
 }
 
-// isTreeLine returns true if the line contains tree-drawing characters or
-// is indented content that follows a tree block.
 func isTreeLine(line string) bool {
 	for _, ch := range line {
 		switch ch {
@@ -121,27 +271,18 @@ func isTreeLine(line string) bool {
 	return false
 }
 
-// parseLine extracts the depth, name, and whether it's a directory from one tree line.
-// Depth is measured in visual "steps" (each connector symbol = 1 step).
 func parseLine(line string) (depth int, name string, isDir bool) {
-	// Count the depth by the number of tree prefix groups.
-	// Each group is either "│   " or "    " (4 chars) before the final connector.
-	prefixEnd := 0
 	runes := []rune(line)
 	i := 0
 
-	// Count leading indent groups (│ + spaces or just spaces)
 	for i < len(runes) {
-		// Consume one indent block: either "│   " or "    "
 		if runes[i] == '│' {
 			depth++
 			i++
-			// Skip trailing spaces of this group
 			for i < len(runes) && runes[i] == ' ' {
 				i++
 			}
 		} else if runes[i] == ' ' {
-			// Count spaces — 4 spaces = 1 depth level (fallback for space-only indents)
 			spaceCount := 0
 			j := i
 			for j < len(runes) && runes[j] == ' ' {
@@ -159,24 +300,18 @@ func parseLine(line string) (depth int, name string, isDir bool) {
 		}
 	}
 
-	// Skip the connector (├── or └──)
 	if i < len(runes) && (runes[i] == '├' || runes[i] == '└') {
-		i++ // ├ or └
+		i++
 		for i < len(runes) && (runes[i] == '─' || runes[i] == ' ') {
 			i++
 		}
 	}
 
-	prefixEnd = i
-
-	// Rest of line is the name + optional comment
-	rest := strings.TrimSpace(string(runes[prefixEnd:]))
+	rest := strings.TrimSpace(string(runes[i:]))
 	if rest == "" {
 		return
 	}
 
-	// Strip inline comment (everything after first whitespace following the name)
-	// e.g. "app.go                   # Einstiegspunkt"
 	namePart := rest
 	for j, ch := range rest {
 		if unicode.IsSpace(ch) {
@@ -184,58 +319,70 @@ func parseLine(line string) (depth int, name string, isDir bool) {
 			break
 		}
 	}
-
 	name = strings.TrimSpace(namePart)
 
-	// Determine if directory: ends with "/" or has no extension and no dot in last segment
-	if strings.HasSuffix(name, "/") {
+	switch {
+	case strings.HasSuffix(name, "/"):
 		name = strings.TrimSuffix(name, "/")
 		isDir = true
-	} else if !strings.Contains(name, ".") {
+	case !strings.Contains(name, "."):
 		isDir = true
 	}
-
 	return
 }
 
-// createStructure creates all dirs and empty files under rootDir.
-func createStructure(rootDir string, entries []entry) (created, skipped, errs int) {
+// ── creator ───────────────────────────────────────────────────────────────────
+
+func createStructure(rootDir string, entries []entry, dryRun, verbose bool, msg Messages) (created, skipped, errs int) {
 	for _, e := range entries {
 		fullPath := filepath.Join(rootDir, e.path)
 
 		if e.isDir {
+			if dryRun {
+				fmt.Printf(msg.CreatedDir+"\n", e.path)
+				created++
+				continue
+			}
 			if err := os.MkdirAll(fullPath, 0755); err != nil {
-				fmt.Fprintf(os.Stderr, "  ✗ Ordner: %s → %v\n", fullPath, err)
+				fmt.Fprintf(os.Stderr, msg.ErrMkdir+"\n", fullPath, err)
 				errs++
 			} else {
-				fmt.Printf("  📁 %s/\n", e.path)
+				if verbose {
+					fmt.Printf(msg.CreatedDir+"\n", e.path)
+				}
 				created++
 			}
-		} else {
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
-				fmt.Fprintf(os.Stderr, "  ✗ Elternordner für %s → %v\n", fullPath, err)
-				errs++
-				continue
-			}
-
-			// Skip if file already exists
-			if _, err := os.Stat(fullPath); err == nil {
-				fmt.Printf("  ⏭  %s (existiert bereits)\n", e.path)
-				skipped++
-				continue
-			}
-
-			f, err := os.Create(fullPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  ✗ Datei: %s → %v\n", fullPath, err)
-				errs++
-				continue
-			}
-			f.Close()
-			fmt.Printf("  📄 %s\n", e.path)
-			created++
+			continue
 		}
+
+		// File
+		if dryRun {
+			fmt.Printf(msg.CreatedFile+"\n", e.path)
+			created++
+			continue
+		}
+
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+			fmt.Fprintf(os.Stderr, msg.ErrParent+"\n", fullPath, err)
+			errs++
+			continue
+		}
+		if _, err := os.Stat(fullPath); err == nil {
+			if verbose {
+				fmt.Printf(msg.SkippedFile+"\n", e.path)
+			}
+			skipped++
+			continue
+		}
+		f, err := os.Create(fullPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, msg.ErrCreate+"\n", fullPath, err)
+			errs++
+			continue
+		}
+		f.Close()
+		fmt.Printf(msg.CreatedFile+"\n", e.path)
+		created++
 	}
 	return
 }
