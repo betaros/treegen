@@ -1,9 +1,12 @@
 name: Release
 
-on:
-  push:
-    tags:
-      - "v*.*.*"
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -54,7 +57,7 @@ jobs:
         run: |
           go build \
             -trimpath \
-            -ldflags="-s -w -X main.version=${{ github.ref_name }}" \
+            -ldflags="-s -w -X main.version=${{ github.event.inputs.version }}" \
             -o "${{ matrix.asset_name }}${{ matrix.suffix }}" \
             .
 
@@ -127,10 +130,11 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "treegen ${{ github.ref_name }}"
+          name: "treegen ${{ github.event.inputs.version }}"
           body_path: changelog.txt
           draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(github.event.inputs.version, '-') }}
+          tag_name: ${{ github.event.inputs.version }}
           files: |
             dist/*.tar.gz
             dist/*.zip
